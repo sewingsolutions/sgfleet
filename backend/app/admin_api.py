@@ -53,6 +53,9 @@ from .docker_manager import (
     get_container_status,
 )
 from .docker_manager import (
+    restart_model as docker_restart_model,
+)
+from .docker_manager import (
     start_model as docker_start_model,
 )
 from .docker_manager import (
@@ -632,6 +635,29 @@ async def start_model_endpoint(request: Request, model_id: str):
         raise
     await reload_cache()
     return {"started": model_id}
+
+
+@router.post("/models/{model_id}/restart")
+async def restart_model_endpoint(request: Request, model_id: str):
+    await require_admin(request)
+    m = await get_model_by_id(model_id)
+    if not m:
+        raise HTTPException(status_code=404, detail="Model not found")
+    mark_not_ready(model_id)
+    active = await get_active_models()
+    is_primary = bool(active) and active[0]["model_id"] == model_id
+    try:
+        await docker_restart_model(m, is_primary=is_primary)
+        mark_ready(model_id)
+    except Exception:
+        mark_not_ready(model_id)
+        raise
+    await set_pending_restart(model_id, False)
+    await reload_cache()
+    asyncio.create_task(
+        audit_log.log_admin_action("restart_model", None, json.dumps({"model_id": model_id}), _client_ip(request))
+    )
+    return {"restarted": model_id}
 
 
 @router.post("/models/{model_id}/stop")
@@ -1328,7 +1354,25 @@ async def get_model_health(request: Request, model_id: str | None = None):
     else:
         active_models = await get_active_models()
         if not active_models:
-            return {"status": "no_active_models", "models": []}
+            try:
+                proc = psutil.Process(os.getpid())
+                admin_memory_mb = round(proc.memory_info().rss / (1024 * 1024))
+            except Exception:
+                admin_memory_mb = 0
+            return {
+                "model_id": "",
+                "status": "unreachable",
+                "server_up": False,
+                "model_loaded": False,
+                "http_latency_ms": 0,
+                "container": None,
+                "admin": {
+                    "uptime_seconds": round(time.time() - _startup_time),
+                    "memory_mb": admin_memory_mb,
+                },
+                "error": "no_active_models",
+                "last_checked": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
         m = active_models[0]
         endpoint = f"http://{m['container_alias']}:{m['port']}"
         container_name = m["container_name"]
