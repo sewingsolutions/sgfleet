@@ -174,6 +174,7 @@ async def init_db():
             (14, migrate_to_v14),
             (15, migrate_to_v15),
             (16, migrate_to_v16),
+            (17, migrate_to_v17),
         ]
         for target, fn in migrations:
             if current < target:
@@ -524,6 +525,18 @@ async def migrate_to_v16(db):
     await db.commit()
 
 
+async def migrate_to_v17(db):
+    """Turn crash diagnostics off for all models.
+
+    v16 enabled it for every existing model, which adds SYS_PTRACE to model
+    containers and can write core dumps holding prompt data to the host.
+    It is now opt-in; running containers pick this up on their next restart.
+    """
+    await db.execute("UPDATE models SET crash_diagnostics = 0")
+    await db.execute("UPDATE config SET value = ? WHERE key = ?", ("17", "migration_version"))
+    await db.commit()
+
+
 async def save_startup_error(model_id: str, error: str) -> None:
     """Store the last startup error for a model."""
     async with get_db() as db:
@@ -740,7 +753,7 @@ async def get_all_models() -> list[dict]:
         d = dict(r)
         d["active"] = bool(d["active"])
         d["pending_restart"] = bool(d.get("pending_restart", 0))
-        d["crash_diagnostics"] = bool(d.get("crash_diagnostics", 1))
+        d["crash_diagnostics"] = bool(d.get("crash_diagnostics", 0))
         d["environment"] = json.loads(d.get("environment", "{}"))
         d["command_flags"] = _normalize_command_flags(json.loads(d.get("command_flags", "[]")))
         result.append(d)
@@ -756,7 +769,7 @@ async def get_model_by_id(model_id: str) -> dict | None:
         d = dict(row)
         d["active"] = bool(d["active"])
         d["pending_restart"] = bool(d.get("pending_restart", 0))
-        d["crash_diagnostics"] = bool(d.get("crash_diagnostics", 1))
+        d["crash_diagnostics"] = bool(d.get("crash_diagnostics", 0))
         d["environment"] = json.loads(d.get("environment", "{}"))
         d["command_flags"] = _normalize_command_flags(json.loads(d.get("command_flags", "[]")))
         return d
@@ -771,7 +784,7 @@ async def get_active_models() -> list[dict]:
         d = dict(r)
         d["active"] = True
         d["pending_restart"] = bool(d.get("pending_restart", 0))
-        d["crash_diagnostics"] = bool(d.get("crash_diagnostics", 1))
+        d["crash_diagnostics"] = bool(d.get("crash_diagnostics", 0))
         d["environment"] = json.loads(d.get("environment", "{}"))
         d["command_flags"] = _normalize_command_flags(json.loads(d.get("command_flags", "[]")))
         result.append(d)
@@ -804,7 +817,7 @@ async def create_model(data: dict) -> dict:
                 env_json,
                 data.get("gpu", "auto"),
                 flags_json,
-                1 if data.get("crash_diagnostics", True) else 0,
+                1 if data.get("crash_diagnostics", False) else 0,
             ),
         )
         await db.commit()
@@ -910,7 +923,7 @@ async def get_user_model_access(user_id: int) -> list[dict]:
         d = dict(r)
         d["active"] = bool(d["active"])
         d["pending_restart"] = bool(d.get("pending_restart", 0))
-        d["crash_diagnostics"] = bool(d.get("crash_diagnostics", 1))
+        d["crash_diagnostics"] = bool(d.get("crash_diagnostics", 0))
         d["environment"] = json.loads(d.get("environment", "{}"))
         d["command_flags"] = _normalize_command_flags(json.loads(d.get("command_flags", "[]")))
         result.append(d)
@@ -965,7 +978,7 @@ async def bootstrap_models_from_json(json_path: str) -> int:
                     json.dumps(m.get("environment", {})),
                     m.get("gpu", "auto"),
                     json.dumps(_normalize_command_flags(m.get("command_flags", []))),
-                    1 if m.get("crash_diagnostics", True) else 0,
+                    1 if m.get("crash_diagnostics", False) else 0,
                 ),
             )
             changed_ids.append(mid)
@@ -1134,7 +1147,7 @@ async def get_user_default_model(user_id: int) -> dict | None:
         d = dict(row)
         d["active"] = bool(d["active"])
         d["pending_restart"] = bool(d.get("pending_restart", 0))
-        d["crash_diagnostics"] = bool(d.get("crash_diagnostics", 1))
+        d["crash_diagnostics"] = bool(d.get("crash_diagnostics", 0))
         d["environment"] = json.loads(d.get("environment", "{}"))
         d["command_flags"] = _normalize_command_flags(json.loads(d.get("command_flags", "[]")))
         return d

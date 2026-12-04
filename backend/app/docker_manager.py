@@ -112,7 +112,7 @@ def build_docker_run_cmd(model: dict, is_primary: bool = False) -> list[str]:
     else:
         cmd.extend(["--gpus", f"device={gpu}"])
 
-    coredumps_enabled = model.get("crash_diagnostics", True)
+    coredumps_enabled = model.get("crash_diagnostics", False)
 
     cmd.extend(
         [
