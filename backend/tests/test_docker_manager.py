@@ -152,17 +152,16 @@ class TestBuildDockerRunCmd:
         # only the single model env var, no crash defaults
         assert cmd.count("-e") == 1
 
-    def test_coredumps_default_on_when_key_missing(self):
+    def test_coredumps_default_off_when_key_missing(self):
         from app.docker_manager import build_docker_run_cmd
 
         model = _make_model()
         del model["crash_diagnostics"]
         cmd = build_docker_run_cmd(model)
 
-        assert "SYS_PTRACE" in cmd
-        assert "CUDA_ENABLE_USER_TRIGGERED_COREDUMP=1" in cmd
-        c_idx = cmd.index("-c")
-        assert "mkdir -p /logs/coredumps;" in cmd[c_idx + 1]
+        assert "SYS_PTRACE" not in cmd
+        assert "CUDA_ENABLE_USER_TRIGGERED_COREDUMP=1" not in cmd
+        assert "mkdir -p /logs/coredumps" not in " ".join(cmd)
 
     def test_shell_injection_escaped(self):
         from app.docker_manager import build_docker_run_cmd

@@ -198,7 +198,7 @@ async def init_test_db():
         )""")
         with contextlib.suppress(Exception):
             await db.execute("ALTER TABLE users ADD COLUMN default_model_id INTEGER DEFAULT NULL REFERENCES models(id)")
-        await db.execute("INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)", ("migration_version", "16"))
+        await db.execute("INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)", ("migration_version", "17"))
         await db.commit()
 
 

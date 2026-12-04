@@ -284,7 +284,7 @@ function useModelForm(model: Model | null) {
       : [{ key: "", value: "" }],
   );
   const [commandFlags, setCommandFlags] = useState<FlagPair[]>(parseFlags(model?.command_flags));
-  const [crashDiagnostics, setCrashDiagnostics] = useState(model?.crash_diagnostics ?? true);
+  const [crashDiagnostics, setCrashDiagnostics] = useState(model?.crash_diagnostics ?? false);
   const [saving, setSaving] = useState(false);
 
   const buildPayload = useCallback(() => {
@@ -884,8 +884,8 @@ function ModelEditForm({
               <label htmlFor="crash-diagnostics" className="flex-1 cursor-pointer">
                 <div className="text-sm font-medium text-gray-900 dark:text-white">Crash diagnostics</div>
                 <p className="text-[11px] text-gray-400 dark:text-gray-500">
-                  Captures CUDA core dumps if the model crashes (adds SYS_PTRACE and a core-dump dir). Keep on for
-                  debugging; disable for a leaner container.
+                  Enables CUDA core dumps for debugging (adds SYS_PTRACE and a core-dump dir). Off by default: dumps can
+                  be large and contain prompt data. Turn on only while debugging a crash.
                 </p>
               </label>
             </div>

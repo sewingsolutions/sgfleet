@@ -313,8 +313,16 @@ async def test_update_model_container_alias():
 
 
 @pytest.mark.asyncio
-async def test_create_model_crash_diagnostics_default_on():
+async def test_create_model_crash_diagnostics_default_off():
     result = await create_model(_model_data())
+    assert result["crash_diagnostics"] is False
+
+
+@pytest.mark.asyncio
+async def test_create_model_crash_diagnostics_opt_in():
+    data = _model_data()
+    data["crash_diagnostics"] = True
+    result = await create_model(data)
     assert result["crash_diagnostics"] is True
 
 
@@ -349,7 +357,7 @@ async def test_update_model_crash_diagnostics_sets_pending_restart():
 async def test_crash_diagnostics_in_snapshot():
     await create_model(_model_data())
     versions = await get_model_versions("test-model-1")
-    assert versions[0]["snapshot"]["crash_diagnostics"] is True
+    assert versions[0]["snapshot"]["crash_diagnostics"] is False
 
 
 # ── delete_model ───────────────────────────────────────────────────
@@ -665,7 +673,7 @@ async def test_export_models_contains_all_fields():
     assert m["environment"] == {"CUDA_VISIBLE_DEVICES": "0"}
     assert m["gpu"] == "auto"
     assert m["command_flags"] == ["--enable-metrics"]
-    assert m["crash_diagnostics"] is True
+    assert m["crash_diagnostics"] is False
 
 
 @pytest.mark.asyncio
