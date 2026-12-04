@@ -624,8 +624,14 @@ async def start_model_endpoint(request: Request, model_id: str):
     m = await get_model_by_id(model_id)
     if not m:
         raise HTTPException(status_code=404, detail="Model not found")
+    # Mirror ensure_models_sync's primary selection (first active model in id
+    # order) so a Stop -> Start cycle assigns the sgfleet-server network
+    # alias. Without it the metrics pipeline can no longer resolve the primary
+    # model and SGLang dashboard data stops flowing.
+    active_models = [x for x in await get_all_models() if x.get("active")]
+    is_primary = bool(active_models) and active_models[0]["model_id"] == m["model_id"]
     try:
-        await docker_start_model(m)
+        await docker_start_model(m, is_primary)
         mark_ready(model_id)
     except Exception:
         mark_not_ready(model_id)
