@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import logging
 import socket
@@ -33,6 +34,9 @@ from .prometheus_metrics import (
 from .token_parser import extract_usage_from_body, extract_usage_from_sse
 
 _gateway_logger = logging.getLogger("sgfleet-admin")
+
+# How much of an upstream error answer goes into the log and audit trail.
+_UPSTREAM_ERROR_LOG_BYTES = 2000
 
 httpx_pool = httpx.AsyncClient(
     timeout=300.0,
@@ -415,111 +419,174 @@ async def proxy_request(request: Request):
     else:
         target = endpoint + request.url.path
 
+    ip = (request.client and request.client.host) or "unknown"
+
+    def record_completion(status: int, elapsed: float, error: str | None) -> None:
+        real_metrics.add_user_latency(user["name"], elapsed)
+        request_latency.labels(request.method, request.url.path, str(status), user["name"]).observe(elapsed)
+        upstream_status.labels(str(status), user["name"]).inc()
+        total_requests.labels(request.method, request.url.path, str(status), user["name"]).inc()
+        asyncio.create_task(
+            audit_log.log_request(
+                user["id"], request_id, request.method, request.url.path, status, elapsed * 1000, error
+            )
+        )
+
+    # Open the upstream request before answering, so the client gets the
+    # model's real status code and content type. A StreamingResponse fixes
+    # both when it is constructed; building it first turned every upstream
+    # 4xx/5xx into a 200 whose body was a JSON error, which OpenAI clients
+    # report as "stream ended without finish_reason" and retry pointlessly.
+    exit_stack = contextlib.AsyncExitStack()
+    try:
+        upstream = await exit_stack.enter_async_context(
+            httpx_pool.stream(request.method, target, headers=hdrs, content=body)
+        )
+    except httpx.ConnectError as e:
+        await exit_stack.aclose()
+        release_concurrent_slot(user)
+        elapsed = time.monotonic() - start_time
+        dns_failure = _is_dns_failure(e)
+        if dns_failure:
+            # Container is absent from the docker network. Drop it from the
+            # ready set so subsequent requests get a fast 503 with a proper
+            # "no active model" response instead of the same DNS traceback.
+            mark_not_ready(target_model_id)
+            status = 502
+            error_kind = "container_missing"
+            message = "Model container is not registered; still starting or misconfigured."
+        else:
+            status = 503
+            error_kind = "upstream_unreachable"
+            message = "SGFleet model is not ready, please try again"
+        asyncio.create_task(
+            audit_log.log_request(
+                user["id"],
+                request_id,
+                request.method,
+                request.url.path,
+                status,
+                elapsed * 1000,
+                f"{error_kind}: {target} ({e})",
+            )
+        )
+        _gateway_logger.error(
+            "%s: %s (%s)",
+            error_kind,
+            target,
+            e,
+            extra={
+                "request": {
+                    "event": "upstream_failure",
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status": status,
+                    "latency_ms": round(elapsed * 1000, 1),
+                    "user": user["name"],
+                    "request_id": request_id,
+                    "ip": ip,
+                    "error": f"{error_kind}: {e}",
+                    "model": target_model_id,
+                }
+            },
+        )
+        return JSONResponse(
+            status_code=status,
+            content=_rejection_body(request, status, message, {"detail": message}),
+            headers={"X-Request-ID": request_id},
+        )
+    except Exception as e:
+        await exit_stack.aclose()
+        release_concurrent_slot(user)
+        elapsed = time.monotonic() - start_time
+        record_completion(502, elapsed, str(e))
+        _gateway_logger.log(
+            logging.INFO,
+            "",
+            extra={
+                "request": {
+                    "event": "upstream_failure",
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status": 502,
+                    "latency_ms": round(elapsed * 1000, 1),
+                    "user": user["name"],
+                    "request_id": request_id,
+                    "ip": ip,
+                    "error": str(e) or type(e).__name__,
+                    "model": target_model_id,
+                }
+            },
+        )
+        message = "SGFleet could not reach the model, please try again"
+        return JSONResponse(
+            status_code=502,
+            content=_rejection_body(request, 502, message, {"detail": message}),
+            headers={"X-Request-ID": request_id},
+        )
+
     upstream_headers = {"X-Request-ID": request_id}
-    upstream_content_type = [""]
+    for k, v in upstream.headers.items():
+        if k.lower() not in ("transfer-encoding", "content-encoding", "content-length", "connection", "keep-alive"):
+            upstream_headers[k] = v
+    upstream_content_type = upstream.headers.get("content-type", "")
+
+    if upstream.status_code >= 400:
+        # Error answers are small and never streamed: read them whole, log the
+        # model's message (SGLang does not log why it rejected a request) and
+        # pass it on with the model's own status code.
+        try:
+            error_body = await upstream.aread()
+        finally:
+            await exit_stack.aclose()
+            release_concurrent_slot(user)
+        elapsed = time.monotonic() - start_time
+        error_text = error_body[:_UPSTREAM_ERROR_LOG_BYTES].decode("utf-8", "replace")
+        record_completion(upstream.status_code, elapsed, error_text)
+        _gateway_logger.log(
+            logging.INFO,
+            "",
+            extra={
+                "request": {
+                    "event": "upstream_error",
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status": upstream.status_code,
+                    "latency_ms": round(elapsed * 1000, 1),
+                    "user": user["name"],
+                    "request_id": request_id,
+                    "ip": ip,
+                    "error": error_text,
+                    "model": target_model_id,
+                }
+            },
+        )
+        return Response(content=error_body, status_code=upstream.status_code, headers=upstream_headers)
 
     async def stream_generator():
-        nonlocal start_time
         full_body = bytearray()
         try:
-            async with httpx_pool.stream(request.method, target, headers=hdrs, content=body) as upstream:
-                upstream_status_code[0] = upstream.status_code
-                ct = upstream.headers.get("content-type", "")
-                upstream_content_type[0] = ct
-                for k, v in upstream.headers.items():
-                    lk = k.lower()
-                    if lk not in ("transfer-encoding", "content-encoding", "content-length"):
-                        upstream_headers[k] = v
-                async for chunk in upstream.aiter_bytes(chunk_size=8192):
-                    full_body.extend(chunk)
-                    yield chunk
-                elapsed = time.monotonic() - start_time
-                real_metrics.add_user_latency(user["name"], elapsed)
-                request_latency.labels(
-                    request.method, request.url.path, str(upstream_status_code[0]), user["name"]
-                ).observe(elapsed)
-                upstream_status.labels(str(upstream_status_code[0]), user["name"]).inc()
-                total_requests.labels(
-                    request.method, request.url.path, str(upstream_status_code[0]), user["name"]
-                ).inc()
-                if upstream_status_code[0] == 200:
-                    from .db import upsert_usage
-
-                    prompt_tok = 0
-                    completion_tok = 0
-                    if "text/event-stream" in upstream_content_type[0]:
-                        usage_data = extract_usage_from_sse(bytes(full_body))
-                    else:
-                        usage_data = extract_usage_from_body(bytes(full_body))
-                    prompt_tok = usage_data["prompt_tokens"]
-                    completion_tok = usage_data["completion_tokens"]
-                    await upsert_usage(user["id"], user.get("request_cost", 0.001), prompt_tok, completion_tok)
-                asyncio.create_task(
-                    audit_log.log_request(
-                        user["id"],
-                        request_id,
-                        request.method,
-                        request.url.path,
-                        upstream_status_code[0],
-                        elapsed * 1000,
-                        None,
-                    )
-                )
-        except httpx.ConnectError as e:
+            async for chunk in upstream.aiter_bytes(chunk_size=8192):
+                full_body.extend(chunk)
+                yield chunk
             elapsed = time.monotonic() - start_time
-            dns_failure = _is_dns_failure(e)
-            if dns_failure:
-                # Container is absent from the docker network. Drop it from the
-                # ready set so subsequent requests get a fast 503 with a proper
-                # "no active model" response instead of the same DNS traceback.
-                mark_not_ready(target_model_id)
-                status = 502
-                error_kind = "container_missing"
-                message = "Model container is not registered; still starting or misconfigured."
-            else:
-                status = 503
-                error_kind = "upstream_unreachable"
-                message = "SGFleet model is not ready, please try again"
-            if request.url.path == "/v1/messages":
-                body_msg = json.dumps(_anthropic_error_body(status, message)).encode()
-            elif dns_failure:
-                body_msg = b'{"detail":"Model container is not registered; still starting or misconfigured."}'
-            else:
-                body_msg = b'{"detail":"SGFleet model is not ready, please try again"}'
-            asyncio.create_task(
-                audit_log.log_request(
+            record_completion(upstream.status_code, elapsed, None)
+            if upstream.status_code == 200:
+                from .db import upsert_usage
+
+                if "text/event-stream" in upstream_content_type:
+                    usage_data = extract_usage_from_sse(bytes(full_body))
+                else:
+                    usage_data = extract_usage_from_body(bytes(full_body))
+                await upsert_usage(
                     user["id"],
-                    request_id,
-                    request.method,
-                    request.url.path,
-                    status,
-                    elapsed * 1000,
-                    f"{error_kind}: {target} ({e})",
+                    user.get("request_cost", 0.001),
+                    usage_data["prompt_tokens"],
+                    usage_data["completion_tokens"],
                 )
-            )
-            _gateway_logger.error(
-                "%s: %s (%s)",
-                error_kind,
-                target,
-                e,
-                extra={
-                    "request": {
-                        "event": "upstream_failure",
-                        "method": request.method,
-                        "path": request.url.path,
-                        "status": status,
-                        "latency_ms": round(elapsed * 1000, 1),
-                        "user": user["name"],
-                        "request_id": request_id,
-                        "ip": (request.client and request.client.host) or "unknown",
-                        "error": f"{error_kind}: {e}",
-                        "model": target_model_id,
-                    }
-                },
-            )
-            upstream_status_code[0] = status
-            yield body_msg
         except Exception as e:
+            # The status line is already sent; all we can do is log and cut
+            # the stream so the client sees it end early.
             elapsed = time.monotonic() - start_time
             asyncio.create_task(
                 audit_log.log_request(
@@ -535,26 +602,24 @@ async def proxy_request(request: Request):
                         "method": request.method,
                         "path": request.url.path,
                         "status": 500,
-                        "latency_ms": round(elapsed, 1),
+                        "latency_ms": round(elapsed * 1000, 1),
                         "user": user["name"],
                         "request_id": request_id,
-                        "ip": (request.client and request.client.host) or "unknown",
-                        "error": str(e),
+                        "ip": ip,
+                        "error": str(e) or type(e).__name__,
                     }
                 },
             )
             raise
         finally:
+            await exit_stack.aclose()
             release_concurrent_slot(user)
 
-    upstream_status_code = [200]
-    resp = StreamingResponse(
+    return StreamingResponse(
         stream_generator(),
-        status_code=200,
+        status_code=upstream.status_code,
         headers=upstream_headers,
     )
-
-    return resp
 
 
 async def passthrough_proxy(request: Request):

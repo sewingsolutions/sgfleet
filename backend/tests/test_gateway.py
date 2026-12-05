@@ -1,3 +1,5 @@
+import contextlib
+import logging
 import os
 import time
 
@@ -320,3 +322,111 @@ class TestAnthropicMessagesUpstreamFailure:
             "type": "error",
             "error": {"type": "api_error", "message": "SGFleet model is not ready, please try again"},
         }
+
+
+class _FakeUpstream:
+    def __init__(self, status_code: int, content_type: str, chunks: list[bytes]):
+        self.status_code = status_code
+        self.headers = httpx.Headers({"content-type": content_type, "content-length": "999"})
+        self._chunks = chunks
+        self.closed = False
+
+    async def aread(self) -> bytes:
+        return b"".join(self._chunks)
+
+    async def aiter_bytes(self, chunk_size: int = 8192):
+        for chunk in self._chunks:
+            yield chunk
+
+
+class _FakeStream:
+    def __init__(self, upstream: _FakeUpstream):
+        self._upstream = upstream
+
+    async def __aenter__(self):
+        return self._upstream
+
+    async def __aexit__(self, *args):
+        self._upstream.closed = True
+        return False
+
+
+def _proxy_patches(upstream: _FakeUpstream):
+    return (
+        patch("app.gateway.is_ready", return_value=True),
+        patch("app.gateway.get_active_models_cached", return_value=[{"model_id": "m", "active": True}]),
+        patch("app.gateway.get_model_cached", return_value={"model_id": "m", "active": True}),
+        patch("app.gateway.get_endpoint", return_value="http://m:30000"),
+        patch("app.gateway.get_user_model_access", return_value=None),
+        patch("app.gateway.httpx_pool.stream", return_value=_FakeStream(upstream)),
+        patch("app.db.upsert_usage", AsyncMock()),
+    )
+
+
+class TestUpstreamStatusPassthrough:
+    """The client sees the model's own status code, content type and body."""
+
+    def _post(self, client, upstream: _FakeUpstream):
+        with contextlib.ExitStack() as stack:
+            for p in _proxy_patches(upstream):
+                stack.enter_context(p)
+            stack.enter_context(patch("app.gateway.authenticate_user", return_value=_gateway_user()))
+            return client.post(
+                "/v1/chat/completions",
+                headers={"Authorization": "Bearer sk-test"},
+                json={"model": "m", "messages": [], "stream": True},
+            )
+
+    def test_upstream_400_keeps_status_and_body(self, client):
+        error = (
+            b'{"object":"error","message":"Assistant tool call function.arguments must be valid JSON.",'
+            b'"type":"BadRequest","param":null,"code":400}'
+        )
+        upstream = _FakeUpstream(400, "application/json", [error])
+        resp = self._post(client, upstream)
+        assert resp.status_code == 400
+        assert resp.headers["content-type"] == "application/json"
+        assert resp.content == error
+        assert upstream.closed
+
+    def test_upstream_400_is_logged_with_message(self, client, caplog):
+        error = b'{"object":"error","message":"bad args","code":400}'
+        with caplog.at_level(logging.INFO, logger="sgfleet-admin"):
+            self._post(client, _FakeUpstream(400, "application/json", [error]))
+        events = [getattr(r, "request", {}) for r in caplog.records]
+        logged = [e for e in events if e.get("event") == "upstream_error"]
+        assert logged and logged[0]["status"] == 400 and "bad args" in logged[0]["error"]
+
+    def test_upstream_500_keeps_status(self, client):
+        resp = self._post(client, _FakeUpstream(500, "application/json", [b'{"error":"boom"}']))
+        assert resp.status_code == 500
+        assert resp.json() == {"error": "boom"}
+
+    def test_upstream_200_stream_keeps_content_type(self, client):
+        chunks = [b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n', b"data: [DONE]\n\n"]
+        upstream = _FakeUpstream(200, "text/event-stream", chunks)
+        resp = self._post(client, upstream)
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        assert resp.content == b"".join(chunks)
+        assert upstream.closed
+
+    def test_upstream_unreachable_returns_503(self, client):
+        with patch("app.gateway.authenticate_user") as mock_auth:
+            mock_auth.return_value = _gateway_user()
+            with (
+                patch("app.gateway.is_ready", return_value=True),
+                patch("app.gateway.get_active_models_cached", return_value=[{"model_id": "m", "active": True}]),
+                patch("app.gateway.get_model_cached", return_value={"model_id": "m", "active": True}),
+                patch("app.gateway.get_endpoint", return_value="http://m:30000"),
+                patch("app.gateway.get_user_model_access", return_value=None),
+                patch(
+                    "app.gateway.httpx_pool.stream",
+                    return_value=_StreamRaisesConnectError(httpx.ConnectError("connect fail")),
+                ),
+            ):
+                resp = client.post(
+                    "/v1/chat/completions", headers={"Authorization": "Bearer sk-test"}, json={"model": "m"}
+                )
+        assert resp.status_code == 503
+        assert resp.json() == {"detail": "SGFleet model is not ready, please try again"}
