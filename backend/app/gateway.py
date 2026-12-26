@@ -633,15 +633,21 @@ async def passthrough_proxy(request: Request):
         )
 
     endpoint = get_cached_active_endpoint()
-    target = endpoint + request.url.path if endpoint else "http://localhost" + request.url.path
+    if not endpoint:
+        return JSONResponse(status_code=503, content={"detail": "No active model is ready"})
+
+    target = endpoint + request.url.path
     if str(request.query_params):
         target += "?" + str(request.query_params)
-    upstream = await httpx_passthrough.request(
-        request.method,
-        target,
-        headers=dict(request.headers),
-        content=await request.body(),
-    )
+    try:
+        upstream = await httpx_passthrough.request(
+            request.method,
+            target,
+            headers=dict(request.headers),
+            content=await request.body(),
+        )
+    except httpx.ConnectError:
+        return JSONResponse(status_code=503, content={"detail": "Model is not reachable"})
     return Response(
         content=upstream.content,
         status_code=upstream.status_code,

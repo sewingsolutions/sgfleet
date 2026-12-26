@@ -4,6 +4,7 @@ import os
 import time
 from contextlib import asynccontextmanager, suppress
 
+import httpx
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import Response, StreamingResponse
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
@@ -13,12 +14,19 @@ from . import log_store
 from . import metrics as real_metrics
 from .admin_api import router as admin_api_router
 from .admin_ui import router as admin_ui_router
-from .db import get_all_models, get_db, init_db
+from .db import clear_startup_error, get_all_models, get_db, init_db
 from .docker_manager import ensure_models_sync
 from .gateway import authenticate_user, create_gateway_router, create_passthrough_router, httpx_passthrough, httpx_pool
 from .logging import setup_logging
 from .metrics_api import router as metrics_api_router
-from .model_registry import mark_not_ready, mark_ready, reload_cache, set_ready_ids
+from .model_registry import (
+    get_all_models_cached,
+    is_ready,
+    mark_not_ready,
+    mark_ready,
+    reload_cache,
+    set_ready_ids,
+)
 from .prometheus_metrics import handler as prometheus_handler
 from .user_api import router as user_api_router
 
@@ -26,11 +34,14 @@ logger = setup_logging()
 
 _metrics_cleanup_task = None
 _audit_cleanup_task = None
+_readiness_task = None
+
+READINESS_RECHECK_INTERVAL = 30.0
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _metrics_cleanup_task, _audit_cleanup_task
+    global _metrics_cleanup_task, _audit_cleanup_task, _readiness_task
     await init_db()
 
     # Rotate model container logs on startup
@@ -64,8 +75,9 @@ async def lifespan(app: FastAPI):
 
     _metrics_cleanup_task = asyncio.create_task(real_metrics.cleanup())
     _audit_cleanup_task = asyncio.create_task(audit_log.cleanup())
+    _readiness_task = asyncio.create_task(_readiness_loop())
     yield
-    for t in (_metrics_cleanup_task, _audit_cleanup_task):
+    for t in (_metrics_cleanup_task, _audit_cleanup_task, _readiness_task):
         if t:
             t.cancel()
             with suppress(asyncio.CancelledError):
@@ -191,6 +203,38 @@ async def _start_model_sync():
             logger.info("Model sync completed. No models configured.")
     except Exception as e:
         logger.error("Model sync failed: %s", e)
+
+
+async def _recheck_unready_models() -> None:
+    """Mark active models as ready once their container answers /health.
+
+    Startup gives up after a timeout and a DNS failure drops a model from the
+    ready set. Without a recheck, a container that comes up afterwards stays
+    unroutable until someone restarts the backend.
+    """
+    for model in get_all_models_cached():
+        model_id = model["model_id"]
+        if not model.get("active") or is_ready(model_id):
+            continue
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(f"http://{model['container_alias']}:{model['port']}/health")
+        except httpx.HTTPError:
+            continue
+        if resp.status_code >= 500:
+            continue
+        mark_ready(model_id)
+        await clear_startup_error(model_id)
+        logger.info("Model %s is reachable again and marked ready", model_id)
+
+
+async def _readiness_loop() -> None:
+    while True:
+        await asyncio.sleep(READINESS_RECHECK_INTERVAL)
+        try:
+            await _recheck_unready_models()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Readiness recheck failed: %s", e)
 
 
 app = FastAPI(title="SGFleet", lifespan=lifespan)
